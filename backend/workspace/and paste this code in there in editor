@@ -1,0 +1,6 @@
+def add(a, b):
+    """Return the sum of a and b."""
+    return a + b
+
+# Example usage:
+print(add(3, 5))  # Output: 8

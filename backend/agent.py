@@ -12,7 +12,7 @@ import sys
 from fastapi import HTTPException
 
 import memory
-from core import DATA, MAX_CHARS, WORKSPACE, generate, read_text, safe_path, workspace_files
+from core import DATA, MAX_CHARS, WORKSPACE, generate, provider, read_text, safe_path, workspace_files
 
 BACKUPS = WORKSPACE / ".backups"
 HISTORY = DATA / "history.log"
@@ -104,7 +104,9 @@ def backup(path: str) -> None:
     copy.write_text(content, encoding="utf-8")
 
 
-def project_text(budget: int = 60_000) -> str:
+def project_text() -> str:
+    # Groq's free plan allows far fewer tokens per minute.
+    budget = 18_000 if provider() == "groq" else 60_000
     chunks = []
     for name in workspace_files():
         try:

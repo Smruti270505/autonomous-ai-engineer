@@ -53,7 +53,7 @@ def read_text(target: Path) -> str:
         raise HTTPException(415, "Not a text file.")
 
 
-def _post(model: str, method: str, body: dict) -> dict:
+def _post(model: str, method: str, body: dict, seconds: int = 180) -> dict:
     key = os.getenv("GEMINI_API_KEY")
     if not key:
         raise HTTPException(503, "Server is missing GEMINI_API_KEY.")
@@ -63,13 +63,13 @@ def _post(model: str, method: str, body: dict) -> dict:
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:{method}",
                 headers={"x-goog-api-key": key},
                 json=body,
-                timeout=httpx.Timeout(180, connect=20),
+                timeout=httpx.Timeout(seconds, connect=20),
             )
             break
         except httpx.HTTPError as error:
             print(f"Gemini connection problem (try {attempt}): {type(error).__name__}: {error}", flush=True)
             # A slow answer is not retried: it would only keep the user waiting longer.
-            if attempt == 3 or isinstance(error, httpx.ReadTimeout):
+            if attempt == 3 or seconds < 60 or isinstance(error, httpx.ReadTimeout):
                 raise HTTPException(502, f"Could not reach Gemini ({type(error).__name__}). Try again.")
             time.sleep(2)
     if response.status_code == 429:
@@ -80,15 +80,65 @@ def _post(model: str, method: str, body: dict) -> dict:
     return response.json()
 
 
+def provider() -> str:
+    return os.getenv("LLM_PROVIDER", "gemini").strip().lower()
+
+
+def _groq(contents: list, system: str, schema: dict | None):
+    key = os.getenv("GROQ_API_KEY")
+    if not key:
+        raise HTTPException(503, "Server is missing GROQ_API_KEY.")
+    if schema:
+        fields = ", ".join(schema["properties"])
+        system += (f"\nReply with only a JSON object using these keys: {fields}. "
+                   f"Required: {', '.join(schema['required'])}. Leave out keys you do not need. "
+                   f"Types: {json.dumps(schema['properties'])}")
+    messages = [{"role": "system", "content": system.strip()}] if system else []
+    messages += [
+        {"role": "assistant" if c["role"] == "model" else "user",
+         "content": "\n".join(p["text"] for p in c["parts"])}
+        for c in contents
+    ]
+    body = {"model": os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"), "messages": messages,
+            "reasoning_effort": "low"}
+    if schema:
+        body["response_format"] = {"type": "json_object"}
+    try:
+        response = httpx.post("https://api.groq.com/openai/v1/chat/completions",
+                              headers={"Authorization": f"Bearer {key}"}, json=body,
+                              timeout=httpx.Timeout(90, connect=20))
+    except httpx.HTTPError as error:
+        print(f"Groq connection problem: {type(error).__name__}: {error}", flush=True)
+        raise HTTPException(502, f"Could not reach Groq ({type(error).__name__}). Try again.")
+    if response.status_code in (413, 429):
+        raise HTTPException(429, "Groq free limit reached. Wait a minute, or use a smaller file.")
+    if response.status_code != 200:
+        print("Groq error", response.status_code, response.text[:500], flush=True)
+        raise HTTPException(502, f"Groq returned error {response.status_code}. Check the server logs.")
+    try:
+        choice = response.json()["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise HTTPException(502, "The answer was cut off. Ask for a smaller change.")
+        text = choice["message"]["content"]
+        return json.loads(text) if schema else str(text)
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise HTTPException(502, "Groq sent an unreadable answer. Try again.")
+
+
 def generate(contents, system: str = "", schema: dict | None = None):
-    """Ask Gemini. Returns text, or a parsed object when a schema is given."""
+    """Ask the chosen model. Returns text, or a parsed object when a schema is given."""
     if isinstance(contents, str):
         contents = [{"role": "user", "parts": [{"text": contents}]}]
+    if provider() == "groq":
+        return _groq(contents, system, schema)
     body: dict = {"contents": contents}
+    # "low" thinking answers much faster than the default, "medium".
+    config: dict = {"thinkingConfig": {"thinkingLevel": os.getenv("GEMINI_THINKING", "low")}}
+    body["generationConfig"] = config
     if system:
         body["systemInstruction"] = {"parts": [{"text": system}]}
     if schema:
-        body["generationConfig"] = {"responseMimeType": "application/json", "responseSchema": schema}
+        config.update(responseMimeType="application/json", responseSchema=schema)
     data = _post(os.getenv("GEMINI_MODEL", "gemini-3.8-flash"), "generateContent", body)
     try:
         candidate = data["candidates"][0]
@@ -102,5 +152,5 @@ def generate(contents, system: str = "", schema: dict | None = None):
 
 def embed(text: str) -> list[float]:
     model = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001")
-    data = _post(model, "embedContent", {"model": f"models/{model}", "content": {"parts": [{"text": text[:6000]}]}})
+    data = _post(model, "embedContent", {"model": f"models/{model}", "content": {"parts": [{"text": text[:6000]}]}}, seconds=15)
     return data["embedding"]["values"]
