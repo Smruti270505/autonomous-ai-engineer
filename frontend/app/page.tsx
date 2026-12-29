@@ -1,15 +1,31 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import FileExplorer from "../components/FileExplorer";
 import CodeEditor from "../components/CodeEditor";
 import ChatPanel, { type AgentResult } from "../components/ChatPanel";
-import { api } from "../lib";
+import AuthForm from "../components/AuthForm";
+import { api, supabase } from "../lib";
 
 export default function Home() {
-  const [password, setPassword] = useState("");
-  const [signedIn, setSignedIn] = useState(false);
+  // undefined: still checking, null: logged out
+  const [user, setUser] = useState<{ id: string; email: string } | null | undefined>(undefined);
+
+  useEffect(() => {
+    const { data } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUser(session ? { id: session.user.id, email: session.user.email ?? "" } : null);
+    });
+    return () => data.subscription.unsubscribe();
+  }, []);
+
+  if (user === undefined) return <p className="m-auto">Loading...</p>;
+  if (user === null) return <AuthForm />;
+  // The key gives every account a fresh editor and chat.
+  return <Workspace key={user.id} email={user.email} />;
+}
+
+function Workspace({ email }: { email: string }) {
   const [files, setFiles] = useState<string[]>([]);
   const [path, setPath] = useState("");
   const [code, setCode] = useState("");
@@ -32,14 +48,9 @@ export default function Home() {
     }
   };
 
-  const signIn = (event: React.FormEvent) => {
-    event.preventDefault();
-    run(async () => {
-      setFiles(await api<string[]>(password, "/files"));
-      setSignedIn(true);
-      setStatus("");
-    });
-  };
+  useEffect(() => {
+    api<string[]>("/files").then(setFiles).catch((e: Error) => setStatus(e.message));
+  }, []);
 
   const canLeave = () => !dirty || window.confirm("Discard unsaved changes?");
 
@@ -54,7 +65,7 @@ export default function Home() {
   const open = (file: string) => {
     if (busy || file === path || !canLeave()) return;
     run(async () => {
-      const data = await api<{ content: string }>(password, `/file?path=${encodeURIComponent(file)}`);
+      const data = await api<{ content: string }>(`/file?path=${encodeURIComponent(file)}`);
       show(file, data.content, data.content);
     });
   };
@@ -68,8 +79,8 @@ export default function Home() {
       return;
     }
     run(async () => {
-      await api(password, "/file", "PUT", { path: name, content: "" });
-      setFiles(await api<string[]>(password, "/files"));
+      await api("/file", "PUT", { path: name, content: "" });
+      setFiles(await api<string[]>("/files"));
       show(name, "", "");
     });
   };
@@ -77,7 +88,7 @@ export default function Home() {
   const save = () => {
     const content = code;
     run(async () => {
-      await api(password, "/file", "PUT", { path, content });
+      await api("/file", "PUT", { path, content });
       setSavedCode(content);
       setStatus("Saved.");
     });
@@ -90,7 +101,7 @@ export default function Home() {
         setProposal({ path: target, content: next });
       } else if (canLeave()) {
         run(async () => {
-          const data = await api<{ content: string }>(password, `/file?path=${encodeURIComponent(target)}`);
+          const data = await api<{ content: string }>(`/file?path=${encodeURIComponent(target)}`);
           show(target, data.content, data.content);
           setProposal({ path: target, content: next });
         });
@@ -98,38 +109,19 @@ export default function Home() {
     }
     if (changed) {
       run(async () => {
-        const list = await api<string[]>(password, "/files");
+        const list = await api<string[]>("/files");
         setFiles(list);
         setStatus("");
         if (!path) return;
         if (!list.includes(path)) {
           show("", "", "");
         } else if (!dirty) {
-          const data = await api<{ content: string }>(password, `/file?path=${encodeURIComponent(path)}`);
+          const data = await api<{ content: string }>(`/file?path=${encodeURIComponent(path)}`);
           show(path, data.content, data.content);
         }
       });
     }
   };
-
-  if (!signedIn) {
-    return (
-      <form onSubmit={signIn} className="m-auto w-80 space-y-3">
-        <h1 className="font-bold text-xl">Autonomous AI Engineer</h1>
-        <input
-          type="password"
-          placeholder="App password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          className="w-full bg-zinc-900 text-white p-3 rounded"
-        />
-        <button disabled={busy} className="w-full bg-blue-600 text-white p-3 rounded disabled:opacity-50">
-          Open editor
-        </button>
-        <p className="text-sm text-red-400">{status}</p>
-      </form>
-    );
-  }
 
   // A proposal only applies to the file it was made for.
   const pending = proposal && proposal.path === path ? proposal.content : null;
@@ -142,6 +134,9 @@ export default function Home() {
         <div className="flex items-center gap-3 p-2 border-b border-zinc-800 text-sm">
           <span className="truncate">{path || "No file open"}{dirty && " ●"}</span>
           <span className="flex-1 truncate text-zinc-400">{status}</span>
+          <button onClick={() => canLeave() && supabase.auth.signOut()} title={email} className="text-zinc-400 hover:text-white">
+            Log out
+          </button>
           {pending !== null ? (
             <>
               <button
@@ -164,7 +159,6 @@ export default function Home() {
       </main>
 
       <ChatPanel
-        password={password}
         path={path}
         code={code}
         onResult={onResult}

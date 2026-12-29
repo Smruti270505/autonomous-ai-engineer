@@ -1,8 +1,7 @@
-"""Shared settings, safe file paths and the Gemini calls."""
+"""Calls to the AI models."""
 import json
 import os
 import time
-from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
@@ -10,47 +9,7 @@ from fastapi import HTTPException
 
 load_dotenv()
 
-BASE = Path(__file__).parent
-WORKSPACE = Path(os.getenv("WORKSPACE_DIR") or BASE / "workspace").resolve()
-DATA = Path(os.getenv("DATA_DIR") or BASE / "data").resolve()
-WORKSPACE.mkdir(parents=True, exist_ok=True)
-DATA.mkdir(parents=True, exist_ok=True)
 MAX_CHARS = 200_000
-SKIP_DIRS = {"node_modules", "__pycache__", "venv"}
-
-
-def safe_path(relative: str) -> Path:
-    """Resolve a user-supplied path and refuse anything outside the workspace."""
-    try:
-        target = (WORKSPACE / relative).resolve()
-        parts = target.relative_to(WORKSPACE).parts
-    except (ValueError, OSError):
-        raise HTTPException(400, "Invalid path.")
-    if not parts or any(p.startswith(".") for p in parts):
-        raise HTTPException(400, "Invalid path.")
-    return target
-
-
-def workspace_files() -> list[str]:
-    found = []
-    for root, dirs, names in os.walk(WORKSPACE):
-        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS]
-        for name in names:
-            path = Path(root) / name
-            if not name.startswith(".") and not path.is_symlink():
-                found.append(path.relative_to(WORKSPACE).as_posix())
-    return sorted(found)
-
-
-def read_text(target: Path) -> str:
-    if not target.is_file():
-        raise HTTPException(404, "File not found.")
-    if target.stat().st_size > MAX_CHARS:
-        raise HTTPException(413, "File is too large.")
-    try:
-        return target.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        raise HTTPException(415, "Not a text file.")
 
 
 def _post(model: str, method: str, body: dict, seconds: int = 180) -> dict:

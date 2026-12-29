@@ -9,7 +9,6 @@ interface Message {
 }
 
 interface Props {
-  password: string;
   path: string;
   code: string;
   onResult: (result: AgentResult) => void;
@@ -22,7 +21,7 @@ export interface AgentResult {
   changed: boolean;
 }
 
-export default function ChatPanel({ password, path, code, onResult }: Props) {
+export default function ChatPanel({ path, code, onResult }: Props) {
   const [message, setMessage] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(false);
@@ -39,7 +38,7 @@ export default function ChatPanel({ password, path, code, onResult }: Props) {
     setError("");
     setLoading(true);
     try {
-      const res = await api<AgentResult>(password, "/chat", "POST", {
+      const res = await api<AgentResult>("/chat", "POST", {
         messages: history.slice(-20),
         path: path || null,
         content: path ? code : null,

@@ -1,11 +1,23 @@
+import { createClient } from "@supabase/supabase-js";
+
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
 
-export async function api<T>(password: string, path: string, method = "GET", body?: unknown): Promise<T> {
+// Placeholders let the build succeed; logging in needs the real values.
+export const supabase = createClient(
+  process.env.NEXT_PUBLIC_SUPABASE_URL || "http://missing.invalid",
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "missing",
+);
+
+export async function api<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+  const { data: auth } = await supabase.auth.getSession(); // refreshes an expired token
   let res: Response;
   try {
     res = await fetch(API_URL + path, {
       method,
-      headers: { "Content-Type": "application/json", "X-App-Password": password },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${auth.session?.access_token ?? ""}`,
+      },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {

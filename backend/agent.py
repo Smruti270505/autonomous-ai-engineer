@@ -1,21 +1,19 @@
-"""Chat commands. A command must be at the START of the message."""
+"""Chat commands. A command must be at the START of the message.
+
+This is the multi-user version: commands that run code are turned off, because
+they would let one user reach the server and other people's data.
+"""
 import ast
 import datetime
 import operator
-import os
 import random
 import re
-import signal
-import subprocess
-import sys
 
 from fastapi import HTTPException
 
 import memory
-from core import DATA, MAX_CHARS, WORKSPACE, generate, provider, read_text, safe_path, workspace_files
-
-BACKUPS = WORKSPACE / ".backups"
-HISTORY = DATA / "history.log"
+from core import generate, provider
+from store import clean_path
 
 COMMANDS = {
     "help": "list all commands (also: what tools)",
@@ -45,15 +43,16 @@ COMMANDS = {
     "time": "time (also: what is the time)",
     "random number": "random number",
     "echo": "echo hello",
-    "run python": "run python app.py",
-    "self heal": "self heal app.py",
-    "run command": "run command pip list",
 }
 ALIASES = {
     "what tools": "help", "available tools": "help", "create a file": "create file",
     "read code": "read file", "debug file": "fix bugs", "what is the time": "time",
     "backup file": "backup", "restore backup": "restore",
 }
+DISABLED = ("run python", "self heal", "run command")
+# How many AI requests each command uses from the daily limit.
+AI_COST = {"update file": 1, "analyze project": 1, "summarize code": 1, "analyze bugs": 1,
+           "improve code": 1, "fix bugs": 1, "multi agent": 4, "plan": 1}
 NO_ARGUMENT = {"help", "list files", "directory info", "scan project", "analyze project",
                "dependency map", "show history", "time", "random number"}
 # What the planner may use on its own: nothing that deletes, overwrites or executes.
@@ -70,7 +69,7 @@ CODE_SCHEMA = {
 
 def parse(message: str) -> tuple[str, str] | None:
     text = message.strip()
-    names = {**{c: c for c in COMMANDS}, **ALIASES}
+    names = {**{c: c for c in (*COMMANDS, *DISABLED)}, **ALIASES}
     for phrase in sorted(names, key=len, reverse=True):
         match = re.match(rf"{re.escape(phrase)}(?=$|\s|\?)", text, re.IGNORECASE)
         if match:
@@ -96,23 +95,12 @@ def propose(path: str, code: str, instruction: str) -> dict:
     return result(out["reply"], None if new == code else new, path)
 
 
-def backup(path: str) -> None:
-    source = safe_path(path)
-    content = read_text(source)
-    copy = BACKUPS / source.relative_to(WORKSPACE)
-    copy.parent.mkdir(parents=True, exist_ok=True)
-    copy.write_text(content, encoding="utf-8")
-
-
-def project_text() -> str:
+def project_text(user) -> str:
     # Groq's free plan allows far fewer tokens per minute.
     budget = 18_000 if provider() == "groq" else 60_000
     chunks = []
-    for name in workspace_files():
-        try:
-            chunk = f"### {name}\n{read_text(safe_path(name))[:8000]}\n"
-        except HTTPException:
-            continue
+    for name, content in user.all_files():
+        chunk = f"### {name}\n{content[:8000]}\n"
         if len(chunk) > budget:
             break
         budget -= len(chunk)
@@ -120,14 +108,14 @@ def project_text() -> str:
     return "".join(chunks) or "(empty project)"
 
 
-def dependency_map() -> str:
+def dependency_map(user) -> str:
     lines = []
-    for name in workspace_files():
+    for name, content in user.all_files():
         if not name.endswith(".py"):
             continue
         try:
-            tree = ast.parse(read_text(safe_path(name)))
-        except (SyntaxError, ValueError, HTTPException):
+            tree = ast.parse(content)
+        except (SyntaxError, ValueError):
             lines.append(f"{name}: could not read")
             continue
         found = set()
@@ -162,51 +150,6 @@ def calculate(expression: str) -> str:
         return "I can only calculate with numbers and + - * / // %."
 
 
-def execute(command, shell: bool = False) -> tuple[bool, str]:
-    """Run code in the workspace. This is NOT a sandbox, so it is off by default."""
-    if os.getenv("ENABLE_CODE_EXECUTION", "").lower() != "true":
-        raise HTTPException(403, "Code execution is off. Set ENABLE_CODE_EXECUTION=true on the server to allow it.")
-    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "LANG") if k in os.environ}
-    process = subprocess.Popen(
-        command, shell=shell, cwd=WORKSPACE, env=env, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-        start_new_session=os.name != "nt",
-    )
-    try:
-        output, _ = process.communicate(timeout=30)
-    except subprocess.TimeoutExpired:
-        if os.name != "nt":
-            os.killpg(process.pid, signal.SIGKILL)
-        else:
-            process.kill()
-        process.communicate()
-        return False, "Stopped after 30 seconds."
-    return process.returncode == 0, output[-8000:] or "(no output)"
-
-
-def self_heal(path: str) -> dict:
-    target = safe_path(path)
-    read_text(target)
-    logs, changed = [], False
-    for attempt in range(4):  # up to 3 fixes, each one tested
-        ok, output = execute([sys.executable, str(target)])
-        logs.append(f"Run {attempt + 1}: {'success' if ok else 'failed'}\n{output}")
-        if ok or attempt == 3:
-            break
-        fix = propose(path, read_text(target), f"This program fails with:\n{output}\nFix it.")
-        if fix["new_content"] is None:
-            logs.append("No fix was suggested.")
-            break
-        if not changed:
-            backup(path)
-            changed = True
-        target.write_text(fix["new_content"], encoding="utf-8")
-        logs.append(f"Fix applied: {fix['reply']}")
-    if changed:
-        logs.append(f"The original is backed up. Type: restore {path}")
-    return result("\n\n".join(logs), changed=changed)
-
-
 def multi_agent(task: str) -> str:
     plan = generate(f"You are a planning agent. Write a short step-by-step plan.\nTask: {task}")
     code = generate(f"You are a coding agent. Implement this plan.\nTask: {task}\nPlan:\n{plan}")
@@ -216,11 +159,11 @@ def multi_agent(task: str) -> str:
     return f"=== PLAN ===\n{plan}\n\n=== REVIEW ===\n{review}\n\n=== FINAL CODE ===\n{final}"
 
 
-def run_plan(task: str, open_path: str | None, content: str | None) -> dict:
+def run_plan(user, task: str, open_path: str | None, content: str | None) -> dict:
     catalog = "\n".join(f"- {COMMANDS[c]}" for c in sorted(PLAN_SAFE))
     out = generate(
         f"Break the task into at most 5 commands, written exactly like these examples:\n{catalog}\n"
-        f"Files: {workspace_files()[:100]}\nTask: {task}",
+        f"Files: {user.files()[:100]}\nTask: {task}",
         schema={"type": "OBJECT", "properties": {"commands": {"type": "ARRAY", "items": {"type": "STRING"}}},
                 "required": ["commands"]},
     )
@@ -231,7 +174,7 @@ def run_plan(task: str, open_path: str | None, content: str | None) -> dict:
             logs.append(f"> {line}\nSkipped: not allowed in a plan.")
             continue
         try:
-            done = run(*step, open_path, content)
+            done = run(user, *step, open_path, content)
             changed = changed or done["changed"]
             logs.append(f"> {line}\n{done['reply']}")
         except HTTPException as error:
@@ -239,29 +182,41 @@ def run_plan(task: str, open_path: str | None, content: str | None) -> dict:
     return result("\n\n".join(logs) or "No steps were planned.", changed=changed)
 
 
-def run(command: str, arg: str, open_path: str | None = None, content: str | None = None) -> dict:
-    with HISTORY.open("a", encoding="utf-8") as log:
-        log.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M} {command} {arg}".strip()[:300] + "\n")
+def run(user, command: str, arg: str, open_path: str | None = None, content: str | None = None) -> dict:
+    if command in DISABLED:
+        return result("Running code is turned off in the multi-user version. Try: fix bugs <file>")
+    if command in AI_COST:
+        user.charge(AI_COST[command])
+    user.log(f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M} UTC  {command} {arg}".strip())
 
     def code_of(path: str) -> str:
         # Prefer what is in the editor, even if not saved yet.
         if path == open_path and content is not None:
             return content
-        return read_text(safe_path(path))
+        return user.read(path)
 
     def require_saved(path: str) -> None:
-        if path == open_path and content is not None and content != read_text(safe_path(path)):
+        if path == open_path and content is not None and content != user.find(path):
             raise HTTPException(409, "Save the file first.")
 
     if command == "help":
         return result("\n".join(f"{name}  →  {usage}" for name, usage in COMMANDS.items()))
     if command == "create file":
-        target = safe_path(arg)
-        if target.exists():
+        # Accepts "app.py" and also "named hello.c and write a hello world program".
+        words = re.sub(r"^(with\s+)?((named|called)\s+)?((with|as)\s+)?", "", arg, flags=re.IGNORECASE).split(maxsplit=1)
+        if not words:
+            return result("Say the file name, for example: create file app.py")
+        name, wanted = words[0].strip("\"'`,:"), words[1] if len(words) > 1 else ""
+        if user.find(name) is not None:
             return result("That file already exists.")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("", encoding="utf-8")
-        return result(f"Created {arg}.", changed=True)
+        text = ""
+        if wanted:
+            user.charge()
+            text = generate(f"Write the complete contents of the file {name}. Request: {wanted}\n"
+                            "Put only the file contents in new_content, without markdown fences.",
+                            schema=CODE_SCHEMA)["new_content"]
+        user.write(name, text)
+        return result(f"Created {name}. Click it in the Explorer to open it.", changed=True)
     if command == "read file":
         return result(code_of(arg))
     if command == "update file":
@@ -271,30 +226,28 @@ def run(command: str, arg: str, open_path: str | None = None, content: str | Non
         return propose(name, code_of(name), instruction)
     if command == "delete file":
         require_saved(arg)
-        backup(arg)
-        safe_path(arg).unlink()
+        user.backup(arg)
+        user.delete(arg)
         return result(f"Deleted {arg}. To undo, type: restore {arg}", changed=True)
     if command == "rename file":
         names = arg.split()
         if len(names) != 2:
             return result("Use: rename file old.py new.py")
         require_saved(names[0])
-        old, new = safe_path(names[0]), safe_path(names[1])
-        if not old.is_file() or new.exists():
+        old, new = names
+        if user.find(old) is None or user.find(new) is not None:
             return result("The old file must exist and the new name must be free.")
-        new.parent.mkdir(parents=True, exist_ok=True)
-        old.rename(new)
-        return result(f"Renamed {names[0]} to {names[1]}.", changed=True)
+        user.rename(old, new)
+        return result(f"Renamed {old} to {new}.", changed=True)
     if command in ("list files", "scan project"):
-        return result("\n".join(workspace_files()) or "No files.")
+        return result("\n".join(user.files()) or "No files.")
     if command == "directory info":
-        files = workspace_files()
-        size = sum((WORKSPACE / f).stat().st_size for f in files)
-        return result(f"{len(files)} files, {size} bytes.")
+        files = user.all_files()
+        return result(f"{len(files)} files, {sum(len(c.encode()) for _, c in files)} bytes.")
     if command == "analyze project":
-        return result(generate(f"Explain the architecture of this project and suggest improvements.\n{project_text()}"))
+        return result(generate(f"Explain the architecture of this project and suggest improvements.\n{project_text(user)}"))
     if command == "dependency map":
-        return result(dependency_map())
+        return result(dependency_map(user))
     if command == "summarize code":
         return result(generate(f"Summarize this code.\n{code_of(arg)}"))
     if command == "analyze bugs":
@@ -310,42 +263,33 @@ def run(command: str, arg: str, open_path: str | None = None, content: str | Non
             return result(f"Syntax error: {error}")
         return result("Python syntax is valid.")
     if command == "backup":
-        backup(arg)
+        user.backup(arg)
         return result(f"Backup of {arg} created.")
     if command == "restore":
-        require_saved(arg) if safe_path(arg).is_file() else None
-        target = safe_path(arg)
-        copy = BACKUPS / target.relative_to(WORKSPACE)
-        if not copy.is_file():
+        if user.find(arg) is not None:
+            require_saved(arg)
+        copy = user.find(arg, "backups")
+        if copy is None:
             return result("No backup exists for that file.")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(copy.read_text(encoding="utf-8"), encoding="utf-8")
+        user.write(clean_path(arg), copy)
         return result(f"Restored {arg}.", changed=True)
     if command == "multi agent":
         return result(multi_agent(arg))
     if command == "plan":
-        return run_plan(arg, open_path, content)
+        return run_plan(user, arg, open_path, content)
     if command == "store memory":
-        memory.store(arg)
+        memory.store(user, arg)
         return result("Memory stored.")
     if command == "search memory":
-        return result("\n\n".join(memory.search(arg)) or "No memories stored.")
+        return result("\n\n".join(memory.search(user, arg)) or "Nothing found.")
     if command == "show history":
-        return result(HISTORY.read_text(encoding="utf-8")[-4000:])
+        return result("\n".join(user.history()))
     if command == "calculate":
         return result(calculate(arg))
     if command == "time":
-        return result(f"{datetime.datetime.now().astimezone():%d-%m-%Y %H:%M:%S %Z}")
+        return result(f"{datetime.datetime.now(datetime.timezone.utc):%d-%m-%Y %H:%M} UTC")
     if command == "random number":
         return result(str(random.randint(1, 100)))
     if command == "echo":
         return result(arg)
-    if command == "run python":
-        require_saved(arg)
-        return result(execute([sys.executable, str(safe_path(arg))])[1], changed=True)
-    if command == "self heal":
-        require_saved(arg)
-        return self_heal(arg)
-    if command == "run command":
-        return result(execute(arg, shell=True)[1], changed=True)
     return result("Unknown command.")

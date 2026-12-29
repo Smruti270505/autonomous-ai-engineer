@@ -1,34 +1,38 @@
-"""Semantic memory (RAG) using Gemini embeddings, stored as JSON."""
-import json
+"""Per-user memory. Semantic search with Gemini embeddings when available, else by words."""
 import math
+import os
+import re
 
-from core import DATA, embed
-
-FILE = DATA / "memory.json"
-LIMIT = 200
+from core import embed
 
 
-def _load() -> list[dict]:
+def _vector(text: str):
+    if not os.getenv("GEMINI_API_KEY"):
+        return None
     try:
-        return json.loads(FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
+        return embed(text)
+    except Exception as error:
+        print("Embedding unavailable:", error, flush=True)
+        return None
 
 
-def store(text: str) -> None:
-    items = _load() + [{"text": text[:4000], "vector": embed(text)}]
-    FILE.write_text(json.dumps(items[-LIMIT:]), encoding="utf-8")
+def store(user, text: str) -> None:
+    user.add_memory(text, _vector(text))
 
 
-def search(query: str, top: int = 3) -> list[str]:
-    items = _load()
+def search(user, query: str, top: int = 3) -> list[str]:
+    items = user.memories()
     if not items:
         return []
-    q = embed(query)
+    q = _vector(query)
+    words = set(re.findall(r"\w+", query.lower()))
 
     def score(item):
-        v = item["vector"]
-        norm = math.hypot(*q) * math.hypot(*v)
-        return sum(a * b for a, b in zip(q, v)) / norm if norm else 0.0
+        v = item.get("vector")
+        if q and v:
+            norm = math.hypot(*q) * math.hypot(*v)
+            return sum(a * b for a, b in zip(q, v)) / norm if norm else 0.0
+        return len(words & set(re.findall(r"\w+", item["text"].lower()))) / (len(words) or 1)
 
-    return [i["text"] for i in sorted(items, key=score, reverse=True)[:top]]
+    ranked = sorted(items, key=score, reverse=True)[:top]
+    return [i["text"] for i in ranked if score(i) > 0]
