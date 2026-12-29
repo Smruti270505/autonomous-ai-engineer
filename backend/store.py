@@ -108,4 +108,5 @@ def current_user(authorization: str = Header(default="")) -> Store:
     response = _send("GET", f"{store.url}/auth/v1/user", headers=store.headers)
     if response.status_code != 200:
         raise HTTPException(401, "Your login expired. Log in again.")
+    store.user_id = response.json()["id"]
     return store

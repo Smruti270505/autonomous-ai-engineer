@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 import agent
 import memory
+import runner
 from core import MAX_CHARS, generate, provider
 from store import Store, current_user
 
@@ -68,6 +69,17 @@ def read_file(path: str, user: Store = Depends(current_user)):
 def save_file(data: SaveRequest, user: Store = Depends(current_user)):
     user.write(data.path, data.content)
     return {"saved": data.path}
+
+
+class RunRequest(BaseModel):
+    path: str = Field(max_length=300)
+    content: str = Field(max_length=MAX_CHARS)
+    stdin: str = Field(default="", max_length=10_000)
+
+
+@app.post("/run")
+def run_code(data: RunRequest, user: Store = Depends(current_user)):
+    return runner.run(user.user_id, data.path, data.content, data.stdin)
 
 
 SYSTEM_PROMPT = """You are a coding assistant inside a code editor.

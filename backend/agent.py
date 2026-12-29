@@ -184,7 +184,7 @@ def run_plan(user, task: str, open_path: str | None, content: str | None) -> dic
 
 def run(user, command: str, arg: str, open_path: str | None = None, content: str | None = None) -> dict:
     if command in DISABLED:
-        return result("Running code is turned off in the multi-user version. Try: fix bugs <file>")
+        return result("To run a program, open the file and press the Run button. Server commands are turned off.")
     if command in AI_COST:
         user.charge(AI_COST[command])
     user.log(f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M} UTC  {command} {arg}".strip())

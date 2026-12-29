@@ -34,7 +34,24 @@ function Workspace({ email }: { email: string }) {
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
 
+  const [stdin, setStdin] = useState("");
+  const [output, setOutput] = useState<{ text: string; ok: boolean } | null>(null);
+  const [running, setRunning] = useState(false);
+
   const dirty = code !== savedCode;
+
+  const runCode = async () => {
+    setRunning(true);
+    setOutput({ text: "Compiling and running...", ok: true });
+    try {
+      const res = await api<{ output: string; ok: boolean }>("/run", "POST", { path, content: code, stdin });
+      setOutput({ text: res.output, ok: res.ok });
+    } catch (e) {
+      setOutput({ text: (e as Error).message, ok: false });
+    } finally {
+      setRunning(false);
+    }
+  };
 
   const run = async (task: () => Promise<void>) => {
     setBusy(true);
@@ -59,6 +76,7 @@ function Workspace({ email }: { email: string }) {
     setCode(content);
     setSavedCode(saved);
     setProposal(null);
+    setOutput(null);
     setStatus("");
   };
 
@@ -134,6 +152,13 @@ function Workspace({ email }: { email: string }) {
         <div className="flex items-center gap-3 p-2 border-b border-zinc-800 text-sm">
           <span className="truncate">{path || "No file open"}{dirty && " ●"}</span>
           <span className="flex-1 truncate text-zinc-400">{status}</span>
+          <button
+            onClick={runCode}
+            disabled={running || pending !== null || !/\.(c|cpp|cc|py|java|js)$/i.test(path)}
+            className="bg-green-600 px-3 py-1 rounded disabled:opacity-40"
+          >
+            ▶ Run
+          </button>
           <button onClick={() => canLeave() && supabase.auth.signOut()} title={email} className="text-zinc-400 hover:text-white">
             Log out
           </button>
@@ -156,6 +181,19 @@ function Workspace({ email }: { email: string }) {
         <div className="flex-1 min-h-0">
           <CodeEditor path={path} code={code} proposal={pending} onChange={setCode} />
         </div>
+        {path && (
+          <div className="h-48 flex border-t border-zinc-800 text-sm font-mono">
+            <textarea
+              value={stdin}
+              onChange={(e) => setStdin(e.target.value)}
+              placeholder="Program input (type it before pressing Run)"
+              className="w-1/3 bg-zinc-950 p-2 outline-none resize-none border-r border-zinc-800"
+            />
+            <pre className={`flex-1 overflow-auto p-2 whitespace-pre-wrap ${output && !output.ok ? "text-red-400" : ""}`}>
+              {output ? output.text : "Output appears here."}
+            </pre>
+          </div>
+        )}
       </main>
 
       <ChatPanel
